@@ -152,8 +152,13 @@ class FireworksBackend(TinkerBackend):
         # (expensive, slow-to-create) remote infrastructure.
         from training.utils.rl.losses import validate_loss_path
 
+        from rllm.trainer.algorithms.loss import native_loss_names, resolve_loss
+
         algorithm_config = kwargs.get("algorithm_config") or AlgorithmConfig.from_config(cfg.rllm.algorithm)
-        validate_loss_path(builtin_loss_args(algorithm_config))
+        # A custom rLLM loss (e.g. dppo_tv) runs on the client forward_backward_custom path,
+        # not a Fireworks builtin kernel, so the builtin-loss validation does not apply.
+        if resolve_loss(algorithm_config, native_losses=native_loss_names("fireworks")) is None:
+            validate_loss_path(builtin_loss_args(algorithm_config))
 
         provision_cfg = self._build_provision_config(algorithm_config)
 
@@ -216,6 +221,10 @@ class FireworksBackend(TinkerBackend):
 
             cfg = self.full_config
             rollout_extra = dict(cfg.get("rollout_engine", {}))
+            # Render turn-0 prompts with the same renderer the gateway uses for
+            # the cumulative bridge (rllm.gateway.renderer_family), so engine and
+            # gateway agree across turns. renderer_name still flows via rollout_extra.
+            renderer_family = cfg.rllm.gateway.get("renderer_family", "auto") if cfg.rllm.get("gateway") else "auto"
             self.rollout_engine = FireworksEngine(
                 tokenizer=self.tokenizer,
                 sampler=self.sampling_client,
@@ -226,6 +235,7 @@ class FireworksBackend(TinkerBackend):
                 disable_thinking=rollout_extra.pop("disable_thinking", False),
                 accumulate_reasoning=rollout_extra.pop("accumulate_reasoning", False),
                 reasoning_effort=rollout_extra.pop("reasoning_effort", "medium"),
+                renderer_family=renderer_family,
                 router_replay=cfg.rllm.algorithm.get("router_replay", "disabled") == "R3",
                 **rollout_extra,
             )

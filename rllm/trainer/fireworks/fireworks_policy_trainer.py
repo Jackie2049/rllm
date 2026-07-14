@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 import tinker
 from fireworks.training.sdk import WeightSyncer
+from omegaconf import OmegaConf
 from tinker.types import AdamParams
 from training.utils.client import ReconnectableClient
 
@@ -29,6 +30,7 @@ from rllm.trainer.algorithms import (
     CompactFilteringConfig,
     TransformConfig,
 )
+from rllm.trainer.algorithms.loss import native_loss_names, resolve_loss
 from rllm.trainer.tinker.tinker_policy_trainer import (
     compute_schedule_lr_multiplier,
     require_training_client,
@@ -108,6 +110,9 @@ class FireworksPolicyTrainer:
         self.weight_syncer = weight_syncer
         self._rlor_mgr = rlor_mgr
         self._policy_job_id = policy_job_id
+        # Transient-fault tolerance for training-client RPCs (see _run_training_op).
+        self._step_max_retries = max(0, int(OmegaConf.select(config, "fireworks_infra.common.step_max_retries", default=2)))
+        self._step_retry_backoff_s = float(OmegaConf.select(config, "fireworks_infra.common.step_retry_backoff_s", default=10.0))
         self._resume_checkpoint_name = self.config.training.get("resume_from_dcp_checkpoint")
         self._resume_source_job_id = self.config.training.get("resume_from_fireworks_job_id") or policy_job_id
 
@@ -115,6 +120,122 @@ class FireworksPolicyTrainer:
         self.transform_config = transform_config or TransformConfig()
         self.algorithm_config = algorithm_config or AlgorithmConfig.from_config(self.config.rllm.algorithm)
         self.resolve_builtin_loss(self.algorithm_config)
+
+    def _get_vocab_size(self) -> int | None:
+        """Tokenizer vocab bound for the out-of-vocab trajectory filter (None = disabled).
+
+        The serving stack can (rarely) return a sampled token id past the trainer's
+        embedding (a padded-lm-head slot); one such id fails the whole
+        forward_backward with "Invalid token id", so the transform drops those
+        trajectories up front. The tokenizer is the authority on the bound —
+        the served model path is not HF-resolvable, but ``model.tokenizer_model`` is.
+        """
+        if not hasattr(self, "_vocab_size_cache"):
+            try:
+                from transformers import AutoTokenizer
+
+                tok_name = OmegaConf.select(self.config, "model.tokenizer_model")
+                self._vocab_size_cache = len(AutoTokenizer.from_pretrained(tok_name)) if tok_name else None
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Out-of-vocab trajectory filter disabled (could not resolve tokenizer vocab size): %s", e)
+                self._vocab_size_cache = None
+        return self._vocab_size_cache
+
+    # ------------------------------------------------------------------
+    # Transient-fault tolerance for training-client RPCs
+    # ------------------------------------------------------------------
+
+    # Substrings marking a retryable transient failure on the shared training
+    # client — channel/deadline blips (typically around the per-step weight
+    # hot-load), not data errors. Mirrors the rollout engine's transient markers.
+    _TRANSIENT_MARKERS = (
+        "timeout",
+        "timed out",
+        "deadline",
+        "unavailable",
+        "connection",
+        "connection reset",
+        "broken pipe",
+        "eof",
+        "502",
+        "503",
+        "504",
+        "goaway",
+        "rst_stream",
+    )
+
+    def _is_transient(self, exc: BaseException) -> bool:
+        """Whether *exc* looks like a transient channel/timeout fault (vs a data error)."""
+        if isinstance(exc, TimeoutError | ConnectionError):
+            return True
+        text = f"{type(exc).__name__}: {exc}".lower()
+        return any(marker in text for marker in self._TRANSIENT_MARKERS)
+
+    def _reconnect_training_client(self) -> bool:
+        """Best-effort refresh of the training client's channel to the **same** job.
+
+        Re-resolves the trainer endpoint via the job manager and rebinds the
+        ``ReconnectableClient`` to it (the SDK's own ``_connect`` path, which we
+        replicate here because ``from_training_client`` instances carry no job
+        manager). Server-side optimizer/gradient state lives with the job, which
+        is unchanged — this only replaces a stale channel. Returns True on success.
+
+        Note: this refreshes ``self.training_client`` (used by forward / fwd-bwd /
+        optim_step) only; the ``WeightSyncer`` holds the raw client, so its calls
+        are retried without reconnect.
+        """
+        mgr, job_id = self._rlor_mgr, self._policy_job_id
+        if mgr is None or not job_id:
+            logger.warning("Cannot reconnect training client: rlor_mgr/policy_job_id unset")
+            return False
+        try:
+            endpoint = mgr.wait_for_existing(job_id)
+            self.training_client._use_endpoint(endpoint)
+            logger.info("Reconnected training client to job %s", job_id)
+            return True
+        except Exception as exc:
+            logger.warning("Training client reconnect failed for job %s: %s", job_id, exc)
+            return False
+
+    async def _run_training_op(self, fn, *args, op_name: str, reconnect: bool = False, **kwargs):
+        """Run a blocking training-client RPC in a thread, retrying transient faults.
+
+        On a transient error (timeout / connection / channel reset — typically a
+        blip on the shared training client around the per-step weight hot-load)
+        we optionally reconnect to the same job and retry, up to
+        ``step_max_retries`` times with linear backoff. Non-transient errors
+        (e.g. malformed data) and cancellation propagate immediately.
+
+        CAVEAT: forward_backward / optim_step mutate server-side state (gradient
+        accumulation / optimizer). A retry assumes the failed RPC did NOT commit
+        that mutation — true for channel/dispatch failures, where the server
+        never ran it. A *false* timeout (server finished but the ack was lost)
+        could double-apply for that one step; retries are kept low and this
+        bounded, rare perturbation is preferred over crashing a multi-hour run.
+        For genuine slowness, raise ``step_timeout`` instead of relying on retry.
+        """
+        attempt = 0
+        while True:
+            try:
+                return await asyncio.to_thread(fn, *args, **kwargs)
+            except Exception as exc:  # noqa: BLE001 — re-raised below unless transient
+                if attempt >= self._step_max_retries or not self._is_transient(exc):
+                    raise
+                attempt += 1
+                backoff = self._step_retry_backoff_s * attempt
+                logger.warning(
+                    "Training op %r failed (%s: %s); %sretry %d/%d after %.0fs",
+                    op_name,
+                    type(exc).__name__,
+                    exc,
+                    "reconnect+" if reconnect else "",
+                    attempt,
+                    self._step_max_retries,
+                    backoff,
+                )
+                if reconnect:
+                    self._reconnect_training_client()
+                await asyncio.sleep(backoff)
 
     # ------------------------------------------------------------------
     # Initialization
@@ -224,10 +345,13 @@ class FireworksPolicyTrainer:
         Returns the snapshot_name on success, None on failure."""
         if self.weight_syncer is None:
             return None
-        snapshot_name = await asyncio.to_thread(
+        # reconnect=False: the syncer holds the raw client, not self.training_client;
+        # re-dispatching save_and_hotload (idempotent) is the available recovery.
+        snapshot_name = await self._run_training_op(
             self.weight_syncer.save_and_hotload,
             name,
             checkpoint_type=checkpoint_type,
+            op_name="save_and_hotload",
         )
         logger.debug("Weights synced to deployment: %s", name)
         return snapshot_name
@@ -281,10 +405,12 @@ class FireworksPolicyTrainer:
 
         Only called when ``bypass_mode=False`` (3-policy / decoupled PPO).
         """
-        prox_fwd = await asyncio.to_thread(
+        prox_fwd = await self._run_training_op(
             self.training_client.forward,
             datums,
             "cross_entropy",
+            op_name="forward",
+            reconnect=True,
         )
         return [out["logprobs"].data for out in prox_fwd.loss_fn_outputs]
 
@@ -405,6 +531,15 @@ class FireworksPolicyTrainer:
         """
         from training.utils.rl.losses import get_builtin_loss_config, validate_loss_path
 
+        from rllm.trainer.algorithms.loss import native_loss_names, resolve_loss
+
+        # A custom rLLM loss (e.g. dppo_tv) uses forward_backward_custom, not a builtin
+        # kernel — nothing to resolve/validate here (self._builtin_loss stays unused).
+        if resolve_loss(algorithm_config, native_losses=native_loss_names("fireworks")) is not None:
+            self._builtin_loss = None
+            logger.info("Custom rLLM loss %r -> forward_backward_custom (no builtin kernel)", algorithm_config.loss_fn)
+            return
+
         args = builtin_loss_args(algorithm_config)
         validate_loss_path(args, profile)
         result = get_builtin_loss_config(args)
@@ -439,11 +574,59 @@ class FireworksPolicyTrainer:
         raw_datums, adv_metrics = transform_trajectory_groups_to_datums(
             trajectory_groups,
             algorithm_config=algorithm_config,
+            vocab_size=self._get_vocab_size(),
         )
+
+        # Whole batch dropped as malformed (e.g. empty logprobs from overloaded generations).
+        # forward_backward([]) would raise; skip the pass (the training loop then skips optim +
+        # weight sync when no sequences are produced).
+        if not raw_datums:
+            logger.warning(
+                "All %d trajectory group(s) dropped (no trainable sequences); skipping forward-backward for this batch. "
+                "Common cause: inference overload/errors yielding empty logprobs — check async/dropped and reduce rollout concurrency.",
+                len(trajectory_groups),
+            )
+            adv_metrics["train/num_sequences"] = 0
+            adv_metrics["train/dropped_all_sequences"] = 1.0
+            return raw_datums, [], adv_metrics
 
         adv_metrics["train/num_sequences"] = len(raw_datums)
         adv_metrics["train/active_tokens"] = sum(int(sum(datum.loss_fn_inputs["mask"].data)) for datum in raw_datums)
         adv_metrics.update(self._compute_rollout_entropy_metrics(raw_datums))
+
+        # Custom-loss path (shared with Tinker via forward_backward_custom): when
+        # algorithm.loss_fn names an rLLM loss (e.g. dppo_tv, or echo which folds
+        # in ECHO), evaluate it client-side in one pass over the rollout log-probs instead
+        # of the server-side builtin kernel. mu defaults to the sampling (inference)
+        # log-probs — the tmax DPPO choice.
+        # native-first: a loss Fireworks has a builtin (server-side fused) kernel for
+        # (grpo/importance_sampling/dapo/dro/gspo/cispo) runs there; only rLLM losses it
+        # can't run natively (e.g. dppo_tv, echo) take the forward_backward_custom path.
+        resolved = resolve_loss(algorithm_config, native_losses=native_loss_names("fireworks"))
+        if resolved is not None:
+            from rllm.trainer.tinker.custom_loss import build_custom_loss
+
+            # Custom (DPPO) path: logp_old = the inference log-probs on the datums, so pi_old is
+            # never recomputed. offpolicy/* isn't logged (it needs a real proximal forward — a
+            # per-pass diagnostic cost); the loss emits its own (e.g. dppo_tv/mask_frac).
+
+            # server_normalized=True: the closure returns a RAW SUM; optim_step sets
+            # GradAccNormalization from resolved.agg_mode so the server normalizes once across all
+            # grad-accum passes. A per-pass mean here + NONE would scale the grad by num passes.
+            stripped, loss_fn = build_custom_loss(resolved, raw_datums, server_normalized=True)
+            fwd_bwd_result = await self._run_training_op(
+                self.training_client.forward_backward_custom,
+                stripped,
+                loss_fn,
+                op_name="forward_backward_custom",
+                reconnect=True,
+            )
+            if hasattr(fwd_bwd_result, "metrics") and fwd_bwd_result.metrics:
+                for k, v in fwd_bwd_result.metrics.items():
+                    if k not in self._METRIC_SKIP_KEYS:
+                        adv_metrics[f"train/{k}"] = v
+            logger.info("Fireworks custom-loss pass: loss_fn=%s agg_mode=%s params=%s", resolved.name, resolved.agg_mode, resolved.params)
+            return raw_datums, [], adv_metrics
 
         rc = algorithm_config.rollout_correction
         clean_datums, advantages, inf_logprobs, prompt_lens, num_loss_tokens = self._process_datums(raw_datums)
@@ -455,20 +638,26 @@ class FireworksPolicyTrainer:
             for i in range(len(advantages)):
                 advantages[i] /= max(1, num_loss_tokens[i])
 
-        # Proximal logprobs
+        # bypass_mode defaults True: one optim step per batch means a recomputed proximal ==
+        # pi_theta, so the clip ratio is ~1 (inert) and the recompute is wasted. Using the rollout
+        # logprobs as pi_old makes the clip a real trust region vs the behavior policy (DPPO/SAO).
+        # Set bypass_mode=false only for multi-update-per-batch PPO.
+        bypass = rc.bypass_mode if rc.bypass_mode is not None else True
         t0 = time.perf_counter()
-        if rc.bypass_mode:
+        if bypass:
             prox_logprobs = inf_logprobs
         else:
             prox_logprobs = await self._compute_proximal_logprobs(clean_datums)
-        adv_metrics.update(
-            self._compute_offpolicy_metrics(
-                old_logprobs=prox_logprobs,
-                rollout_logprobs=inf_logprobs,
-                masks=[list(datum.loss_fn_inputs["mask"].data) for datum in raw_datums],
+            # offpolicy/* compares a real proximal against rollout (meaningless under bypass,
+            # where prox == rollout), so only compute it when we did the proximal forward.
+            adv_metrics.update(
+                self._compute_offpolicy_metrics(
+                    old_logprobs=prox_logprobs,
+                    rollout_logprobs=inf_logprobs,
+                    masks=[list(datum.loss_fn_inputs["mask"].data) for datum in raw_datums],
+                )
             )
-        )
-        adv_metrics["time/proximal_forward"] = time.perf_counter() - t0
+            adv_metrics["time/proximal_forward"] = time.perf_counter() - t0
 
         # Build datums for the builtin kernel.
         tis_config = TISConfig(level=rc.tis_mode or "token", cap=rc.tis_cap) if rc.tis_mode else None
@@ -483,11 +672,13 @@ class FireworksPolicyTrainer:
         )
 
         kernel_loss, kernel_config = self._builtin_loss
-        fwd_bwd_result = await asyncio.to_thread(
+        fwd_bwd_result = await self._run_training_op(
             self.training_client.forward_backward,
             builtin_datums,
             kernel_loss,
             loss_fn_config=kernel_config,
+            op_name="forward_backward",
+            reconnect=True,
         )
 
         # Merge remote fwd/bwd metrics (e.g. loss) into adv_metrics
@@ -538,10 +729,20 @@ class FireworksPolicyTrainer:
             "seq-mean-token-mean": GradAccNormalization.NUM_SEQUENCES,
         }
         grad_norm = _LOSS_AGG_MAP.get(self.algorithm_config.loss_agg_mode)
-        optim_result = await asyncio.to_thread(
+        # Custom-loss path (forward_backward_custom): the closure returns a RAW SUM over
+        # sequences (build_custom_loss server_normalized=True), so the server must divide by
+        # the count spanning ALL grad-accumulation passes — NUM_LOSS_TOKENS for token-mean,
+        # NUM_SEQUENCES for seq-mean-*. (NONE here would leave the gradient scaled by the
+        # per-step token/sequence count and inflate it by num_fwd_bwd_passes.)
+        resolved = resolve_loss(self.algorithm_config, native_losses=native_loss_names("fireworks"))
+        if resolved is not None:
+            grad_norm = GradAccNormalization.NUM_LOSS_TOKENS if resolved.agg_mode == "token-mean" else GradAccNormalization.NUM_SEQUENCES
+        optim_result = await self._run_training_op(
             self.training_client.optim_step,
             adam_params,
             grad_accumulation_normalization=grad_norm,
+            op_name="optim_step",
+            reconnect=True,
         )
 
         metrics = {}
