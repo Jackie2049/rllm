@@ -198,6 +198,18 @@ class TransformConfig:
     # Whether to drop unnamed trajectories on failure
     drop_unnamed_traj: bool = False
 
+    # Grouping strategy
+    # Controls how trajectories are grouped for advantage computation.
+    # Format: colon-separated fields from episode/trajectory metadata.
+    # Examples:
+    #   "task_id:name" (default) — group by task AND trajectory name,
+    #     so multi-agent roles (solver/judge) get separate groups.
+    #   "task_id" — group by task only, all trajectories for a task
+    #     share one group. Best for GRPO with uniform single-agent rollouts.
+    #   "name" — group by trajectory name only, across tasks.
+    #   "task_id:rollout_idx" — group by task and rollout index.
+    grouping_key: str = "task_id:name"
+
     # Reward configuration
     broadcast: bool = True  # If True, use trajectory-level rewards; if False, use per-step rewards
 
@@ -207,6 +219,7 @@ class TransformConfig:
             impute_missing_names=transform_config.get("impute_missing_names", True),
             default_traj_name=transform_config.get("default_traj_name", _DEFAULT_TRAJ_NAME),
             drop_unnamed_traj=transform_config.get("drop_unnamed_traj", False),
+            grouping_key=transform_config.get("grouping_key", "task_id:name"),
             broadcast=broadcast,
         )
 
@@ -280,6 +293,7 @@ class rLLMAdvantageEstimator(str, Enum):
     # on environment-observation tokens. The advantage math is identical to GRPO;
     # selecting `echo` flips on the env-loss term (see `env_loss_coef`).
     ECHO = "echo"
+    GROUPED_GRPO = "grouped_grpo"
     OTHER = "other"
 
     @classmethod
