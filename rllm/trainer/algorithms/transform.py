@@ -101,7 +101,34 @@ def _validate_and_propagate_rewards(
     return warnings
 
 
-def _build_trajectory_groups(episodes: list[Episode], compact_filtering_config: CompactFilteringConfig | None = None) -> list[TrajectoryGroup]:
+def _resolve_grouping_key(episode: Episode, trajectory: Trajectory, grouping_key: str) -> str:
+    """Resolve a grouping key template into an actual key string.
+
+    Supported formats:
+    - "task_id:name" -> task_id:name compound key
+    - "task_id" -> episode.task_id
+    - "name" -> trajectory.name
+    - "metadata:<key>" -> trajectory.metadata lookup
+    - "uid" -> trajectory.uid (reproduces #605 bug for testing)
+    """
+    parts = grouping_key.split(":")
+    resolved_parts = []
+    for part in parts:
+        if part == "task_id":
+            resolved_parts.append(episode.task_id)
+        elif part == "name":
+            resolved_parts.append(trajectory.name or "unnamed")
+        elif part.startswith("metadata:"):
+            meta_key = part[len("metadata:")]
+            resolved_parts.append(str(trajectory.metadata.get(meta_key, "unknown")) if trajectory.metadata else "unknown")
+        elif part == "uid":
+            resolved_parts.append(trajectory.uid)
+        else:
+            resolved_parts.append(part)  # literal string
+    return ":".join(resolved_parts)
+
+
+def _build_trajectory_groups(episodes: list[Episode], compact_filtering_config: CompactFilteringConfig | None = None, grouping_key: str = "task_id:name") -> list[TrajectoryGroup]:
     """
     Build TrajectoryGroups from episodes based on the configured grouping strategy.
 
@@ -123,8 +150,9 @@ def _build_trajectory_groups(episodes: list[Episode], compact_filtering_config: 
         for trajectory in episode.trajectories:
             if len(trajectory.steps) == 0:
                 continue
-            trajectories_by_name[f"{task_id}:{trajectory.name}"].append(trajectory)
-            metadata_by_name[f"{task_id}:{trajectory.name}"].append(
+            key = _resolve_grouping_key(episode, trajectory, grouping_key)
+            trajectories_by_name[key].append(trajectory)
+            metadata_by_name[key].append(
                 {
                     "task_id": episode.task_id,
                     "rollout_idx": episode.rollout_idx,
@@ -184,7 +212,7 @@ def _default_traj_grouping_hook(episodes: list[Episode], transform_config: Trans
     should not be copied (i.e. only reference is passed). This is explicitly enforced & checked in the
     `transform_episodes_to_trajectory_groups` function.
     """
-    trajectory_groups = _build_trajectory_groups(episodes, compact_filtering_config)  # part 1
+    trajectory_groups = _build_trajectory_groups(episodes, compact_filtering_config, grouping_key=transform_config.grouping_key)  # part 1
     reward_warnings = _validate_and_propagate_rewards(trajectory_groups, transform_config)  # part 2
     if reward_warnings:
         for warning in reward_warnings[:LOG_N_WARNINGS]:

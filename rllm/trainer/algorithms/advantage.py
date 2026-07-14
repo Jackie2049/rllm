@@ -154,6 +154,25 @@ def calculate_echo_advantages(rewards: list[np.ndarray], algorithm_config: Algor
     return calculate_grpo_advantages(rewards, algorithm_config, **kwargs)
 
 
+
+
+@register_adv_estimator(rLLMAdvantageEstimator.GROUPED_GRPO)
+def calculate_grouped_grpo_advantages(rewards: list[np.ndarray], algorithm_config: AlgorithmConfig, **kwargs) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """GRPO advantages with configurable grouping key.
+
+    This estimator delegates to standard GRPO advantage computation.
+    The grouping is controlled upstream by TransformConfig.grouping_key,
+    which determines how trajectories are grouped into TrajectoryGroups
+    before advantage normalization.
+
+    When grouping_key="task_id:name" (default), this is identical to GRPO.
+    Other grouping_key values allow different grouping strategies:
+    - "task_id": group all completions of the same task together
+    - "metadata:<key>": group by a metadata attribute
+    """
+    return calculate_grpo_advantages(rewards, algorithm_config, **kwargs)
+
+
 def _collect_precomputed_advantages(group: TrajectoryGroup, group_role: str) -> list[float]:
     """Collect pre-computed per-token advantages from all steps.
 

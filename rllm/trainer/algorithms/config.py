@@ -200,6 +200,8 @@ class TransformConfig:
 
     # Reward configuration
     broadcast: bool = True  # If True, use trajectory-level rewards; if False, use per-step rewards
+    # Grouping configuration for advantage computation
+    grouping_key: str = "task_id:name"  # How to group trajectories: "task_id:name" (default), "task_id", "metadata:<key>", etc.
 
     @classmethod
     def from_config(cls, transform_config: DictConfig, *, broadcast: bool = True) -> "TransformConfig":
@@ -208,6 +210,7 @@ class TransformConfig:
             default_traj_name=transform_config.get("default_traj_name", _DEFAULT_TRAJ_NAME),
             drop_unnamed_traj=transform_config.get("drop_unnamed_traj", False),
             broadcast=broadcast,
+            grouping_key=transform_config.get("grouping_key", "task_id:name"),
         )
 
 
@@ -280,6 +283,7 @@ class rLLMAdvantageEstimator(str, Enum):
     # on environment-observation tokens. The advantage math is identical to GRPO;
     # selecting `echo` flips on the env-loss term (see `env_loss_coef`).
     ECHO = "echo"
+    GROUPED_GRPO = "grouped_grpo"  # GRPO with configurable grouping key
     OTHER = "other"
 
     @classmethod
