@@ -23,6 +23,47 @@ logger = logging.getLogger(__name__)
 LOG_N_WARNINGS = 1
 
 
+def _resolve_grouping_key(
+    episode: Episode,
+    trajectory: Trajectory,
+    grouping_key: str,
+) -> str:
+    """Resolve a colon-separated grouping key into a concrete group identifier.
+
+    Supported field names (drawn from episode/trajectory metadata):
+        - "task_id"  → episode.task_id
+        - "name"     → trajectory.name
+        - "rollout_idx" → episode.rollout_idx
+
+    The default "task_id:name" preserves the current grouping behavior
+    (one group per trajectory-role per task). Setting "task_id" groups
+    all trajectories of a task together — suitable for single-agent GRPO
+    where all rollouts should share the same advantage baseline.
+
+    Args:
+        episode: The episode containing metadata for the grouping key.
+        trajectory: The trajectory within the episode.
+        grouping_key: Colon-separated field names (e.g. "task_id:name").
+
+    Returns:
+        A string group identifier.
+    """
+    field_map = {
+        "task_id": episode.task_id,
+        "name": trajectory.name,
+        "rollout_idx": episode.rollout_idx,
+    }
+    fields = grouping_key.split(":")
+    parts = []
+    for field in fields:
+        value = field_map.get(field)
+        if value is None:
+            logger.warning(f"Unknown grouping key field '{field}', skipping. Supported: {list(field_map.keys())}")
+            continue
+        parts.append(str(value))
+    return ":".join(parts)
+
+
 def _impute_trajectory_names(
     episodes: list[Episode],
     config: TransformConfig,
@@ -101,16 +142,18 @@ def _validate_and_propagate_rewards(
     return warnings
 
 
-def _build_trajectory_groups(episodes: list[Episode], compact_filtering_config: CompactFilteringConfig | None = None) -> list[TrajectoryGroup]:
+def _build_trajectory_groups(episodes: list[Episode], transform_config: TransformConfig, compact_filtering_config: CompactFilteringConfig | None = None) -> list[TrajectoryGroup]:
     """
     Build TrajectoryGroups from episodes based on the configured grouping strategy.
 
     Args:
         episodes: List of episodes to group
+        transform_config: Transform configuration (includes grouping_key)
 
     Returns:
         List of TrajectoryGroups
     """
+    grouping_key = transform_config.grouping_key
     trajectories_by_name: dict[str, list[Trajectory]] = defaultdict(list)
     metadata_by_name: dict[str, list[dict]] = defaultdict(list)
 
@@ -119,12 +162,12 @@ def _build_trajectory_groups(episodes: list[Episode], compact_filtering_config: 
         # skip episode if it should be masked by compact filtering
         if compact_filtering_config and compact_filtering_config.should_mask(termination_reason):
             continue
-        task_id = episode.task_id
         for trajectory in episode.trajectories:
             if len(trajectory.steps) == 0:
                 continue
-            trajectories_by_name[f"{task_id}:{trajectory.name}"].append(trajectory)
-            metadata_by_name[f"{task_id}:{trajectory.name}"].append(
+            group_key = _resolve_grouping_key(episode, trajectory, grouping_key)
+            trajectories_by_name[group_key].append(trajectory)
+            metadata_by_name[group_key].append(
                 {
                     "task_id": episode.task_id,
                     "rollout_idx": episode.rollout_idx,
@@ -184,7 +227,7 @@ def _default_traj_grouping_hook(episodes: list[Episode], transform_config: Trans
     should not be copied (i.e. only reference is passed). This is explicitly enforced & checked in the
     `transform_episodes_to_trajectory_groups` function.
     """
-    trajectory_groups = _build_trajectory_groups(episodes, compact_filtering_config)  # part 1
+    trajectory_groups = _build_trajectory_groups(episodes, transform_config, compact_filtering_config)  # part 1
     reward_warnings = _validate_and_propagate_rewards(trajectory_groups, transform_config)  # part 2
     if reward_warnings:
         for warning in reward_warnings[:LOG_N_WARNINGS]:

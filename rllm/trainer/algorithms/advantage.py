@@ -154,6 +154,26 @@ def calculate_echo_advantages(rewards: list[np.ndarray], algorithm_config: Algor
     return calculate_grpo_advantages(rewards, algorithm_config, **kwargs)
 
 
+@register_adv_estimator(rLLMAdvantageEstimator.GROUPED_GRPO)
+def calculate_grouped_grpo_advantages(rewards: list[np.ndarray], algorithm_config: AlgorithmConfig, **kwargs) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Grouped GRPO: GRPO advantage computation with configurable grouping.
+
+    The advantage math is identical to standard GRPO (mean-center + normalize by
+    group std). The difference is in how trajectory groups are formed:
+
+    - GRPO (default grouping_key="task_id:name"): groups by task AND trajectory
+      name, so multi-agent roles (solver/judge) get separate groups.
+    - GROUPED_GRPO (grouping_key="task_id"): groups by task only, all trajectories
+      for a task share one group — suitable for single-agent GRPO where all
+      rollouts should share the same advantage baseline.
+
+    The grouping strategy is controlled by ``TransformConfig.grouping_key``.
+    When ``estimator=grouped_grpo`` is selected, the transform pipeline
+    defaults to ``grouping_key="task_id"`` unless overridden explicitly.
+    """
+    return calculate_grpo_advantages(rewards, algorithm_config, **kwargs)
+
+
 def _collect_precomputed_advantages(group: TrajectoryGroup, group_role: str) -> list[float]:
     """Collect pre-computed per-token advantages from all steps.
 
